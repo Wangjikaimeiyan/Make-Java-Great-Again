@@ -12,7 +12,7 @@ const request = axios.create({
 request.interceptors.request.use(//请求拦截器
   (config) => { //成功回调
     const logindata = JSON.parse(localStorage.getItem('loginToken'));
-    if(logindata && logindata.token){
+    if(logindata && logindata.token){//登录成功
       config.headers.token = logindata.token;
     }
     return config;
@@ -23,7 +23,7 @@ request.interceptors.request.use(//请求拦截器
 )
 
 //axios的响应 response 拦截器
-request.interceptors.response.use(
+request.interceptors.response.use(//响应拦截器
   (response) => { //成功回调
     return response.data
   },

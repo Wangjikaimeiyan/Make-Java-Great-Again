@@ -1,8 +1,8 @@
 <script setup>
 
-import { ref, onMounted, watch, nextTick } from 'vue'
+import { ref, reactive, onMounted, watch, nextTick } from 'vue'
 import { Search } from '@element-plus/icons-vue'
-import { queryAllApi, queryApiFilter, queryinfoId, updateDish, addDish, deleteDish,aichat } from '@/api/Chuan'
+import { queryAllApi, queryApiFilter, queryinfoId, updateDish, addDish, deleteDish, aichat } from '@/api/Chuan'
 import { ElCol, ElMessage, ElMessageBox } from 'element-plus'
 
 const input1 = ref('')
@@ -176,7 +176,7 @@ const cancel = () => {
   isImageChanged.value = false
   imageFile.value = null
   imageUrl.value = ''
-  
+
   dialogVisible.value = false
 }
 // 菜品类别
@@ -252,62 +252,78 @@ const deleteThisDish = async (id) => {
     }
   })
 }
-// AI
+
+// ==================== AI ====================
 // 消息列表
 const messageList = ref([
   { role: 'assistant', content: '你好！我是 AI 助手，有什麼可以幫你？' }
 ])
 
-// 使用者輸入內容
+// 使用者輸入
 const userInput = ref('')
-// 聊天區域DOM，用於自動滾動
+// 聊天區域 DOM
 const chatBodyRef = ref(null)
+// 是否正在生成
+const loading = ref(false)
+let abortController = null
 
-// 發送消息核心邏輯
-// 发送消息核心逻辑（流式版，不依赖 axios）
+const scrollToBottom = async () => {
+  await nextTick()
+  const el = chatBodyRef.value
+  if (el) el.scrollTop = el.scrollHeight
+}
+
+// 按钮/Enter 统一入口：生成中就中止，否则发送
+const onSendOrStop = () => {
+  if (loading.value) {
+    abortController?.abort()
+  } else {
+    sendMessage()
+  }
+}
+
+// 发送消息（流式追加同一条 AI 消息）
 const sendMessage = async () => {
   const content = userInput.value.trim()
-  if (!content) return
+  if (!content || loading.value) return
 
-  // 加入用户消息
   messageList.value.push({ role: 'user', content })
   userInput.value = ''
 
-  // 自动滚动到底部
-  await nextTick(() => {
-    const el = chatBodyRef.value
-    el.scrollTop = el.scrollHeight
-  })
+  // 先插入一条占位 AI 消息，流式内容全部追加到它身上
+  const aiMsg = reactive({ role: 'assistant', content: '', streaming: true })
+  messageList.value.push(aiMsg)
+  await scrollToBottom()
+
+  loading.value = true
+  abortController = new AbortController()
 
   try {
-    // 先插入空的AI消息，用于逐字拼接
-    const aiMsg = { role: 'assistant', content: '' }
-    messageList.value.push(aiMsg)
-
-    // 调用你封装的 aichat 流式接口
-    await aichat(content, (text) => {
-      aiMsg.content = aiMsg.content + text
-      // 强制刷新视图
-      messageList.value = [...messageList.value]
-      // 实时滚动到底部
-      nextTick(() => {
-        const el = chatBodyRef.value
-        el.scrollTop = el.scrollHeight
-      })
-    })
-
+    await aichat(
+      content,
+      (chunk, meta) => {
+        if (chunk) {
+          aiMsg.content += chunk
+          aiMsg.streaming = true
+          scrollToBottom()
+        }
+        if (meta?.done) aiMsg.streaming = false
+      },
+      { signal: abortController.signal }
+    )
   } catch (err) {
-    messageList.value.push({
-      role: 'assistant',
-      content: '服务异常，请稍后重试'
-    })
-    console.error('AI对话失败:', err)
+    if (err.name !== 'AbortError') {
+      console.error('AI对话失败:', err)
+      if (!aiMsg.content) aiMsg.content = '服务异常，请稍后重试'
+    }
+  } finally {
+    aiMsg.streaming = false
+    if (!aiMsg.content) aiMsg.content = '（已停止）'
+    loading.value = false
+    abortController = null
+    scrollToBottom()
+    queryAlldishes()
   }
-
-  await nextTick(() => {
-    const el = chatBodyRef.value
-    el.scrollTop = el.scrollHeight
-  })
 }
 
 
@@ -369,9 +385,9 @@ const sendMessage = async () => {
                 <div class="price">
                   ￥ {{ item.price }}
                   <!-- 换行 -->
-                   <br />
-                   <!-- 总销量： -->
-                    <div class="sales">总销量:{{item.sales}}</div>
+                  <br />
+                  <!-- 总销量： -->
+                  <div class="sales">总销量:{{ item.sales }}</div>
                 </div>
                 <!-- 编辑 按钮 -->
                 <el-button type="primary" @click="edit(item.id)" icon="Edit" class="button">编辑</el-button>
@@ -392,15 +408,26 @@ const sendMessage = async () => {
 
           <!-- 消息列表區域 -->
           <div class="chat-body" ref="chatBodyRef">
-            <div v-for="(msg, index) in messageList" :key="index" class="msg-item" :class="msg.role">
-              {{ msg.content }}
+            <div v-for="(msg, index) in messageList" :key="index" class="msg-item"
+              :class="[msg.role, { typing: msg.streaming }]">
+              <template v-if="msg.role === 'assistant' && !msg.content && msg.streaming">
+                <span class="thinking">思考中…</span>
+              </template>
+              <!-- <template v-else-if="msg.role === 'assistant'">
+                <MarkdownViewer :content="msg.content" />
+              </template> -->
+              <template v-else>{{ msg.content }}</template>
             </div>
           </div>
 
           <!-- 輸入區域 -->
           <div class="chat-footer">
-            <el-input v-model="userInput" type="textarea" :rows="2" placeholder="請輸入消息..." @keyup.enter="sendMessage" />
-            <el-button type="primary" @click="sendMessage">發送</el-button>
+            <el-input v-model="userInput" type="textarea" :rows="2" :disabled="loading"
+              placeholder="請輸入消息...（Enter 發送，Shift+Enter 換行）" @keydown.enter.exact.prevent="onSendOrStop" />
+            <el-button :type="loading ? 'danger' : 'primary'" :disabled="!loading && !userInput.trim()"
+              @click="onSendOrStop">
+              {{ loading ? '停止' : '發送' }}
+            </el-button>
           </div>
         </div>
       </div>
@@ -409,8 +436,8 @@ const sendMessage = async () => {
   </div>
   <!-- 定义菜品列表 -->
   <!-- 对话框 -->
-  <el-dialog v-model="dialogVisible" :title="dialogTitle"
-    destroy-on-close @close="cancel"><!--dialogVisible: 控制对话框的显示与隐藏, dialogTitle: 对话框的标题-->
+  <el-dialog v-model="dialogVisible" :title="dialogTitle" destroy-on-close
+    @close="cancel"><!--dialogVisible: 控制对话框的显示与隐藏, dialogTitle: 对话框的标题-->
     <el-form :model="dish" :rules="rules" ref="formRef" label-width="80px"><!-- employee: 员工数据模型 -->
       <!-- 基本信息 -->
       <!-- 第一行 -->
@@ -638,22 +665,20 @@ const sendMessage = async () => {
   /* 靠底部 */
 
 }
-/* AI */
+
+/* ==================== AI ==================== */
 .right-container {
-  /* 保留你原有的彈性屬性 */
   flex: 9;
   min-width: 0;
-  /* 新增：自身作為彈性容器，讓對話框自動撐滿 */
   min-height: 0;
   display: flex;
   flex-direction: column;
   height: 100%;
   box-sizing: border-box;
   padding: 0.5em;
-  /* 相對單位，不寫死px */
 }
 
-/* 對話框外框：完全撐滿父容器，無固定寬高 */
+/* 對話框外框 */
 .ai-chat-box {
   margin-left: 20px;
   flex: 1;
@@ -662,14 +687,13 @@ const sendMessage = async () => {
   display: flex;
   flex-direction: column;
   border: 0.0625em solid #eee;
-  /* 相對單位，對應1px */
   border-radius: 0.5em;
   overflow: hidden;
   background: #fff;
   position: relative;
 }
 
-/* 對話框頭部：不隨容器收縮 */
+/* 對話框頭部 */
 .chat-header {
   padding: 0.75em;
   background: #409eff;
@@ -679,30 +703,50 @@ const sendMessage = async () => {
   flex-shrink: 0;
 }
 
-/* 消息列表：自動佔滿剩餘空間 */
+/* 消息列表 */
 .chat-body {
   flex: 1;
   padding: 0.625em;
   overflow-y: auto;
-  min-height: 0%;
+  min-height: 0;
   background: #f9f9f9;
   display: flex;
   flex-direction: column;
   gap: 0.625em;
-  /* 消息間距，相對單位 */
 }
 
-/* 消息項：無固定margin，靠flex對齊 */
+/* 消息项 */
 .msg-item {
   padding: 0.5em 0.75em;
   border-radius: 0.375em;
   max-width: 75%;
-  /* 相對寬度，不寫死px */
-  word-break: break-all;
+  word-break: break-word;
+  white-space: pre-wrap;
+  line-height: 1.6;
   flex-shrink: 0;
 }
 
-/* 用戶消息靠右 */
+/* 打字光标 */
+.msg-item.assistant.typing::after {
+  content: '▍';
+  margin-left: 2px;
+  color: #409eff;
+  animation: ai-blink 1s steps(2, start) infinite;
+}
+
+@keyframes ai-blink {
+  to {
+    visibility: hidden;
+  }
+}
+
+/* 首次 AI 占位 */
+.thinking {
+  color: #999;
+  font-style: italic;
+}
+
+/* 用户消息靠右 */
 .msg-item.user {
   background: #409eff;
   color: white;
@@ -716,21 +760,23 @@ const sendMessage = async () => {
   align-self: flex-start;
 }
 
-/* 底部輸入區：不隨容器收縮 */
+/* 底部輸入區 */
 .chat-footer {
   display: flex;
   gap: 0.5em;
   padding: 0.625em;
   border-top: 0.0625em solid #eee;
   flex-shrink: 0;
-  /* 固定在下方 */
-
 }
 
-/* 輸入框自動佔滿剩餘寬度 */
 .chat-footer :deep(.el-textarea) {
   flex: 1;
   min-width: 0;
-  /* 防止輸入框撐破彈性容器 */
+}
+
+/* 发送/停止按钮不被 textarea 挤压 */
+.chat-footer :deep(.el-button) {
+  flex-shrink: 0;
+  align-self: flex-end;
 }
 </style>
